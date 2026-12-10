@@ -1,19 +1,35 @@
+
 from app.agents.sql_agent.state import SQLAgentState
 from app.utils.sql_validator import enforce_limit, validate_sql
 
 
 def sql_validation_node(state: SQLAgentState) -> dict:
-    generated_sql = state["generated_sql_query"]
+    generated_sql = state.get("generated_sql_query", "").strip()
+
+    if not generated_sql:
+        return {
+            "is_safe": "No",
+            "comments": "SQL validation failed: generated SQL is empty.",
+        }
 
     is_valid, validation_message = validate_sql(generated_sql)
 
-    update = {
-        "is_safe": "Yes" if is_valid else "No",
-        "comments": validation_message,
+    if not is_valid:
+        return {
+            "is_safe": "No",
+            "comments": validation_message,
+        }
+
+    try:
+        limited_sql = enforce_limit(generated_sql)
+    except Exception as error:
+        return {
+            "is_safe": "No",
+            "comments": f"SQL row-limit enforcement failed: {error}",
+        }
+
+    return {
+        "is_safe": "Yes",
+        "generated_sql_query": limited_sql,
+        "comments": "SQL passed validation and row-limit enforcement.",
     }
-
-    if is_valid:
-        # Written back to state so the SQL shown to the user is what ran.
-        update["generated_sql_query"] = enforce_limit(generated_sql)
-
-    return update

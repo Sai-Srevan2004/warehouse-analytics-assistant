@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Guard limits are design rules, not configuration.
 MAX_ROWS = 1000
 MAX_RETRIES = 2
-PROMPT_ROW_LIMIT = 50  # rows of a result shown to the LLM for explanation
+PROMPT_ROW_LIMIT = 20  # rows of a result shown to the LLM for explanation
 
 
 class Settings(BaseSettings):
@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     GROQ_API_KEY: SecretStr | None = None
     ANTHROPIC_API_KEY: SecretStr | None = None
     OPENAI_API_KEY: SecretStr | None = None
+
+    BLOCKED_COLUMNS: str="EMAIL,PHONE_NUMBER,SSN,AADHAAR_NUMBER"
 
 
 @lru_cache(maxsize=1)

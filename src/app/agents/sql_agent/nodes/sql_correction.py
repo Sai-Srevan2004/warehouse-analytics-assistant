@@ -1,3 +1,4 @@
+
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
@@ -10,20 +11,26 @@ from app.utils.sql_validator import clean_sql
 
 
 def sql_correction_node(state: SQLAgentState) -> dict:
-    execution_result = state["sql_query_execution_result"] or {}
+    execution_result = state.get("sql_query_execution_result") or {}
 
     if execution_result.get("success"):
-        return {"comments": "SQL execution succeeded. Correction is not required."}
+        return {
+            "comments": "SQL execution succeeded. Correction is not required."
+        }
 
-    # After an execution failure the error is in the result; after a validation
-    # rejection the reason is in comments.
-    error = execution_result.get("error") or state["comments"] or "Unknown error"
+    error = (
+        execution_result.get("error")
+        or state.get("comments")
+        or "Unknown SQL validation or execution error."
+    )
 
-    if state["retry_count"] >= MAX_RETRIES:
+    retry_count = state.get("retry_count", 0)
+
+    if retry_count >= MAX_RETRIES:
         return {
             "comments": (
-                f"SQL correction stopped. Maximum of {MAX_RETRIES} correction "
-                f"attempts reached. Last error: {error}"
+                f"SQL correction stopped. Maximum of {MAX_RETRIES} "
+                f"correction attempts reached. Last error: {error}"
             )
         }
 
@@ -47,13 +54,29 @@ def sql_correction_node(state: SQLAgentState) -> dict:
 
     if not corrected_sql:
         return {
-            "retry_count": state["retry_count"] + 1,
-            "comments": f"SQL correction failed: LLM returned an empty query. Last error: {error}",
+            "retry_count": retry_count + 1,
+            "generated_sql_query": "",
+            "comments": (
+                f"SQL correction failed: LLM returned an empty query. "
+                f"Last error: {error}"
+            ),
+        }
+
+    if corrected_sql.strip().rstrip(";") == (
+        state["generated_sql_query"].strip().rstrip(";")
+    ):
+        return {
+            "retry_count": retry_count + 1,
+            "generated_sql_query": "",
+            "comments": (
+                "SQL correction failed: LLM returned the same SQL query "
+                f"without fixing the error. Last error: {error}"
+            ),
         }
 
     return {
         "generated_sql_query": corrected_sql,
-        "retry_count": state["retry_count"] + 1,
+        "retry_count": retry_count + 1,
         "is_safe": "No",
         "sql_query_execution_result": {},
         "comments": f"SQL corrected after error: {error}",

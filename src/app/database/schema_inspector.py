@@ -1,3 +1,4 @@
+
 from functools import lru_cache
 from pathlib import Path
 
@@ -6,111 +7,176 @@ from snowflake.connector import DictCursor
 from app.config.settings import get_settings
 from app.database.connection import get_connection
 
-SCHEMA_NOTES_PATH = Path(__file__).resolve().parents[1] / "config" / "schema_notes.md"
+
+SCHEMA_NOTES_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "config"
+    / "schema_notes.md"
+)
+
+
+def _quote_identifier(identifier: str) -> str:
+    """Safely quote a Snowflake identifier."""
+    escaped = identifier.replace('"', '""')
+    return f'"{escaped}"'
 
 
 def _show(cur, statement: str) -> list[dict]:
-    """Run a SHOW command; return [] if the role cannot see constraints."""
+    """Execute a SHOW statement and return dictionary rows."""
     try:
         cur.execute(statement)
         return cur.fetchall()
     except Exception:
+        # Metadata visibility depends on the Snowflake role.
         return []
 
 
 @lru_cache(maxsize=1)
 def get_database_schema() -> dict:
     """
-    Inspect the GOLD schema only.
-
-    Returns table names, columns (with comments), primary keys and foreign
-    keys. Does not retrieve table records. Cached for the process lifetime;
-    call refresh_schema() after a DDL change.
+    Discover tables, columns, primary keys and foreign keys
+    from the configured Snowflake database and schema.
     """
-    s = get_settings()
-    schema_name = s.SNOWFLAKE_SCHEMA.upper()
-    qualified = f"{s.SNOWFLAKE_DATABASE}.{schema_name}"
+    settings = get_settings()
 
-    schema: dict = {}
+    database = settings.SNOWFLAKE_DATABASE
+    schema = settings.SNOWFLAKE_SCHEMA
 
-    with get_connection().cursor(DictCursor) as cur:
-        cur.execute(
-            """
-            SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE, IS_NULLABLE,
-                   COLUMN_DEFAULT, COMMENT
-            FROM INFORMATION_SCHEMA.COLUMNS
-            WHERE TABLE_SCHEMA = %s
-            ORDER BY TABLE_NAME, ORDINAL_POSITION
-            """,
-            (schema_name,),
+    quoted_database = _quote_identifier(database)
+    quoted_schema = _quote_identifier(schema)
+
+    qualified_schema = f"{quoted_database}.{quoted_schema}"
+
+    information_schema_columns = (
+        f"{quoted_database}.INFORMATION_SCHEMA.COLUMNS"
+    )
+
+    query = f"""
+        SELECT
+            TABLE_NAME,
+            COLUMN_NAME,
+            DATA_TYPE,
+            IS_NULLABLE,
+            COLUMN_DEFAULT,
+            COMMENT
+        FROM {information_schema_columns}
+        WHERE TABLE_SCHEMA = %s
+        ORDER BY TABLE_NAME, ORDINAL_POSITION
+    """
+
+    connection = get_connection()
+
+    with connection.cursor(DictCursor) as cur:
+        cur.execute(query, (schema,))
+        column_rows = cur.fetchall()
+
+        primary_key_rows = _show(
+            cur,
+            f"SHOW PRIMARY KEYS IN SCHEMA {qualified_schema}",
         )
-        for row in cur.fetchall():
-            table = schema.setdefault(
-                row["TABLE_NAME"],
-                {"columns": [], "primary_key": [], "foreign_keys": []},
-            )
-            table["columns"].append(
-                {
-                    "name": row["COLUMN_NAME"],
-                    "type": row["DATA_TYPE"],
-                    "nullable": row["IS_NULLABLE"] == "YES",
-                    "default": row["COLUMN_DEFAULT"],
-                    "comment": row["COMMENT"],
-                }
-            )
 
-        for row in _show(cur, f"SHOW PRIMARY KEYS IN SCHEMA {qualified}"):
-            if row["table_name"] in schema:
-                schema[row["table_name"]]["primary_key"].append(row["column_name"])
+        foreign_key_rows = _show(
+            cur,
+            f"SHOW IMPORTED KEYS IN SCHEMA {qualified_schema}",
+        )
 
-        # Group composite foreign keys by constraint name.
-        fks: dict[tuple, dict] = {}
-        for row in _show(cur, f"SHOW IMPORTED KEYS IN SCHEMA {qualified}"):
-            if row["fk_table_name"] not in schema:
-                continue
-            key = (row["fk_table_name"], row["fk_name"])
-            fk = fks.setdefault(
-                key,
-                {
-                    "columns": [],
-                    "referenced_table": row["pk_table_name"],
-                    "referenced_columns": [],
-                },
-            )
-            fk["columns"].append(row["fk_column_name"])
-            fk["referenced_columns"].append(row["pk_column_name"])
-        for (table_name, _), fk in fks.items():
-            schema[table_name]["foreign_keys"].append(fk)
+    tables = {}
 
-    return schema
+    for row in column_rows:
+        table_name = row["TABLE_NAME"]
+
+        if table_name not in tables:
+            tables[table_name] = {
+                "columns": {},
+                "primary_keys": [],
+                "foreign_keys": [],
+            }
+
+        tables[table_name]["columns"][row["COLUMN_NAME"]] = {
+            "data_type": row["DATA_TYPE"],
+            "nullable": row["IS_NULLABLE"] == "YES",
+            "default": row["COLUMN_DEFAULT"],
+            "comment": row["COMMENT"],
+        }
+
+    # Collect primary keys.
+    for row in primary_key_rows:
+        table_name = row["table_name"]
+        column_name = row["column_name"]
+
+        if table_name in tables:
+            tables[table_name]["primary_keys"].append(column_name)
+
+    # Collect imported foreign keys.
+    for row in foreign_key_rows:
+        table_name = row["fk_table_name"]
+        column_name = row["fk_column_name"]
+
+        if table_name not in tables:
+            continue
+
+        tables[table_name]["foreign_keys"].append(
+            {
+                "column": column_name,
+                "referenced_table": row["pk_table_name"],
+                "referenced_column": row["pk_column_name"],
+                "constraint_name": row["fk_name"],
+            }
+        )
+
+    return {
+        "database": database,
+        "schema": schema,
+        "tables": tables,
+    }
 
 
 def refresh_schema() -> None:
+    """Clear cached schema metadata."""
     get_database_schema.cache_clear()
 
 
-def format_schema_for_prompt(schema: dict) -> str:
-    """Convert the discovered schema into readable text for the LLM."""
-    lines = []
+def format_schema_for_prompt(schema_info: dict | None = None) -> str:
+    """Format discovered schema metadata for an LLM prompt."""
+    schema_info = schema_info or get_database_schema()
 
-    for table_name, details in schema.items():
-        lines.append(f"Table: {table_name}")
+    lines = [
+        f"Database: {schema_info['database']}",
+        f"Schema: {schema_info['schema']}",
+        "",
+    ]
 
-        for column in details["columns"]:
-            nullable = "NULL" if column["nullable"] else "NOT NULL"
-            comment = f" -- {column['comment']}" if column.get("comment") else ""
-            lines.append(
-                f"  - {column['name']} ({column['type']}, {nullable}){comment}"
+    for table_name, table_info in schema_info["tables"].items():
+        lines.append(f"TABLE: {table_name}")
+        lines.append("COLUMNS:")
+
+        for column_name, column_info in table_info["columns"].items():
+            nullable = (
+                "NULLABLE" if column_info["nullable"] else "NOT NULL"
             )
 
-        if details["primary_key"]:
-            lines.append(f"  Primary Key: {', '.join(details['primary_key'])}")
-
-        for fk in details["foreign_keys"]:
             lines.append(
-                f"  Foreign Key: {', '.join(fk['columns'])} -> "
-                f"{fk['referenced_table']}({', '.join(fk['referenced_columns'])})"
+                f"  - {column_name} "
+                f"({column_info['data_type']}, {nullable})"
             )
+
+            if column_info["comment"]:
+                lines.append(f"    Comment: {column_info['comment']}")
+
+        if table_info["primary_keys"]:
+            lines.append(
+                f"PRIMARY KEY: {', '.join(table_info['primary_keys'])}"
+            )
+
+        if table_info["foreign_keys"]:
+            lines.append("FOREIGN KEYS:")
+
+            for fk in table_info["foreign_keys"]:
+                lines.append(
+                    f"  - {fk['column']} -> "
+                    f"{fk['referenced_table']}."
+                    f"{fk['referenced_column']}"
+                )
 
         lines.append("")
 
@@ -118,10 +184,16 @@ def format_schema_for_prompt(schema: dict) -> str:
 
 
 def get_schema_context() -> str:
-    """GOLD schema text plus the hand-written business notes, for prompts."""
-    context = format_schema_for_prompt(get_database_schema())
+    """Combine discovered metadata with optional business notes."""
+    schema_context = format_schema_for_prompt()
 
     if SCHEMA_NOTES_PATH.exists():
-        context += "\n" + SCHEMA_NOTES_PATH.read_text(encoding="utf-8").strip()
+        notes = SCHEMA_NOTES_PATH.read_text(encoding="utf-8").strip()
 
-    return context
+        if notes:
+            schema_context += (
+                "\n\nBUSINESS RULES AND JOIN NOTES:\n"
+                f"{notes}"
+            )
+
+    return schema_context
